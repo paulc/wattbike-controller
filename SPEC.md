@@ -226,8 +226,17 @@ then prints a status line once a second:
 ERG 180W | power 178 W | cad 86 rpm | dist 3.42 km
 ```
 
-Commands read from stdin while riding: `e <watts>`, `g <gear>`, `q`.
-`--raw` prints every proprietary packet in hex, sent and received.
+Commands read from stdin while riding: `e <watts>`, `g <gear>`, `q`. EOF (Ctrl-D)
+also quits. `--raw` prints every proprietary packet in hex, sent and received.
+With no `--erg` or `--gear`, the bike keeps its current mode, which `GetGear` and
+`GetErgoMode` read at connect.
+
+The confirm and retry logic lives in `RideState`, which does no I/O. Its methods
+return the packets to send, and the unit tests drive it with captured echo sequences.
+A pending change is shown in the status line as `(setting GEAR 8)`.
+
+If no FTMS frame arrives for 5 s, `ride` checks `is_connected()` and exits if the link
+has dropped. Turning ergo off on exit is bounded at 2 s, so a dead link can't hang it.
 
 On quit (and on Ctrl-C), the CLI turns ergo off (`SetErgoMode [0x01, w]`) before
 disconnecting. This avoids leaving the bike holding a fixed load.
@@ -262,6 +271,7 @@ tests (§4.1). **Done.**
 **Exit:** `cargo test -p wattbike-proto` passes, and `cargo build -p wattbike-proto --target thumbv7em-none-eabihf` builds.
 
 ### Step 2: CLI `scan` / `probe` / `ride`
+Implemented, and the unit tests pass. It has **not yet been run on the bike**.
 **Exit:** the hardware checks in §4.3 pass.
 
 ### Step 3 (later): nRF52840 firmware

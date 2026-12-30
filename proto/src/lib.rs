@@ -160,7 +160,7 @@ pub fn decode(pkt: &[u8]) -> Option<Packet> {
 /// Power (W) and cadence (rpm) for one revolution, as computed by the Hub app.
 /// `crank_m` is the crank length in metres (the app's default is 0.17).
 pub fn stroke_power(force_sum: f32, time: f32, crank_m: f32) -> Option<(f32, f32)> {
-    if !(time > 0.0) || !force_sum.is_finite() {
+    if time.is_nan() || time <= 0.0 || !force_sum.is_finite() {
         return None;
     }
     let force = force_sum / (100.0 * time);
