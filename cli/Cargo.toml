@@ -1,0 +1,11 @@
+[package]
+name = "wattbike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+proto = { package = "wattbike-proto", path = "../proto" }
+btleplug = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
+futures = "0.3"
+uuid = "1"
