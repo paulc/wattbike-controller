@@ -209,6 +209,32 @@ pub fn parse_indoor_bike_data(b: &[u8]) -> Option<BikeData> {
     Some(d)
 }
 
+/// Longest gap between speed samples that is integrated; anything longer
+/// (e.g. a dropped connection) counts as this long.
+pub const MAX_GAP_MS: u64 = 2000;
+
+/// Distance from integrating speed over time, because the Atom's FTMS data has
+/// no distance field. Each sample's speed is held until the next sample.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Odometer {
+    metres: f32,
+    last: Option<(u64, f32)>,
+}
+
+impl Odometer {
+    pub fn update(&mut self, now_ms: u64, speed_kmh: f32) {
+        if let Some((t, v)) = self.last {
+            let dt_ms = now_ms.saturating_sub(t).min(MAX_GAP_MS);
+            self.metres += v / 3.6 * dt_ms as f32 / 1000.0;
+        }
+        self.last = Some((now_ms, speed_kmh));
+    }
+
+    pub fn metres(&self) -> f32 {
+        self.metres
+    }
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
@@ -367,6 +393,33 @@ mod tests {
         assert_eq!(d.cadence_rpm, Some(86.0));
         assert_eq!(d.distance_m, Some(1));
         assert_eq!(d.power_w, Some(100));
+    }
+
+    #[test]
+    fn ftms_real_atom_frame() {
+        // Captured 2026-12-30: flags 0x0044 (speed, cadence, power; no distance).
+        let d = parse_indoor_bike_data(&hex("44 00 AE 0C 85 00 E7 00")).unwrap();
+        assert_eq!(
+            d,
+            BikeData { speed_kmh: Some(32.46), cadence_rpm: Some(66.5), distance_m: None, power_w: Some(231) }
+        );
+    }
+
+    #[test]
+    fn odometer() {
+        let mut o = Odometer::default();
+        o.update(1000, 36.0); // 10 m/s
+        assert_eq!(o.metres(), 0.0);
+        o.update(1500, 36.0);
+        assert!((o.metres() - 5.0).abs() < 1e-4);
+        o.update(2000, 0.0);
+        assert!((o.metres() - 10.0).abs() < 1e-4);
+        o.update(60_000, 36.0); // stopped: adds nothing
+        assert!((o.metres() - 10.0).abs() < 1e-4);
+        o.update(70_000, 36.0); // 10 s gap is capped at MAX_GAP_MS
+        assert!((o.metres() - 30.0).abs() < 1e-4);
+        o.update(69_000, 36.0); // clock going backwards adds nothing
+        assert!((o.metres() - 30.0).abs() < 1e-4);
     }
 
     #[test]

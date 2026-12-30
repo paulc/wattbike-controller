@@ -17,10 +17,9 @@ Linux needs BlueZ plus `libdbus-1-dev` and `pkg-config` (`sudo apt install libdb
 
 Close the Wattbike Hub app, or turn off Bluetooth on the phone, before connecting.
 
-## Step 0 probe runs
+## Step 0 probe runs (done 2026-12-30)
 
-Save each run's output. These logs answer the open questions in SPEC.md §3 step 0
-and become test fixtures.
+Captures are in `proto/tests/fixtures/`. To re-run after a firmware update:
 
 ```
 wattbike scan

@@ -67,9 +67,9 @@ Every BLE packet is **20 bytes**, zero-padded:
 
 ```
 byte 0   : sequence number (u8). Outbound: incremented per packet, wraps.
+           Inbound: the bike's own counter. It keeps counting across connections.
 byte 1   : device byte. Outbound for ATOM_2020 = 0x07.
-           Inbound: the app accepts {0x02,0x03,0x06,0x0A,0x0D,0x0E}. 0x07 is not in that
-           list, so the bike probably answers with 0x03. Do NOT filter on it; log it.
+           Inbound: 0x03 (confirmed). Don't filter on it.
 byte 2   : command (see table)
 byte 3.. : payload (up to 17 bytes, little-endian)
 ```
@@ -81,13 +81,13 @@ Commands needed for v1 (each response arrives as a notification with the Get* co
 
 | Command | Code | Payload (out) | Response |
 |---|---|---|---|
-| SetErgoMode | `0xB9` | `[mode, watts_lo, watts_hi]`, mode `0x02`=on, `0x01`=off | GetErgoMode `0xBA` `[mode, u16 watts]` |
-| GetErgoMode | `0xBA` | none | `0xBA` `[mode, u16 watts]` |
-| SetGear | `0xB5` | `[gear]`, 1-based gear number | GetGear `0xB6` `[gear]` |
-| GetGear | `0xB6` | none | `0xB6` `[gear]` |
-| StartSession | `0x39` | see below | (maybe needed before the bike streams stroke data) |
+| SetErgoMode | `0xB9` | `[mode, watts_lo, watts_hi]`, mode `0x02`=on, `0x01`=off | one GetErgoMode `0xBA` `[mode, u16 watts, 0x01]` (confirmed) |
+| GetErgoMode | `0xBA` | none | `0xBA` `[mode, u16 watts, 0x01]` (confirmed) |
+| SetGear | `0xB5` | `[gear]`, 1-based gear number | **two** GetGear `0xB6` packets: `[gear, 0x00]` then `[gear, 0x01]` (confirmed) |
+| GetGear | `0xB6` | none | `0xB6` `[gear, 0x01]` (confirmed) |
+| StartSession | `0x39` | see below | not needed for gear, ergo or FTMS data |
 | EndSession | `0x3A` | `[trigger=0x03]` | `0x3A` |
-| GetVersionEx | `0x59` | none | `0x59` `[2 bytes, u32 fw*100, u16, u8]` (useful for checking the link works) |
+| GetVersionEx | `0x59` | none | `0x59` `[00 68, u32 fw*100, 00 B9 00 03]`: 1035100 means firmware 10351 (confirmed) |
 | StrokePackage0 | `0x9E` | inbound | 4×f32: forceSum, time (s/rev), forceLeftSum, timeHalfTurn |
 | StrokePackage1 | `0x9F` | inbound | 4×f32: forceMax, timeLeftPeak, timeRightPeak, heartRate |
 
@@ -95,10 +95,18 @@ Notes:
 - **Gear mode** in the app means: if ergo is on, send `SetErgoMode [0x01, last_watts]`, then `SetGear [n]`.
   The default gear preset has **22 gears**; there is also an 11-gear preset. The CLI
   accepts 1–22 and reports what the bike echoes back.
+- The trailing byte after the gear is unexplained. It is probably "applied": `00` on
+  the immediate acknowledgement, `01` once the change has taken effect. The decoder
+  ignores it, and either packet counts as the echo.
+- **Gear and ergo state persist on the bike across connections.** Gear 16 set in one
+  run was still active at the start of the next, and ergo stays on until it is turned
+  off. Turning ergo off on exit therefore matters.
 - StartSession payload (Mobile, Just Ride): `[0x03, 0x01] + u64 start_ms + [0x00] (no
-  workout id) + u32 0` = 15 bytes. Whether gear or ergo need a session is **unknown**
-  and is tested in step 0.
-- The mapping 0x9E→first half-stroke and 0x9F→second is inferred and needs a capture to confirm.
+  workout id) + u32 0` = 15 bytes. It **isn't needed**: gear, ergo and FTMS data all
+  worked without it. It stays in `proto` but v1 doesn't use it.
+- No stroke packets (0x9E/0x9F) arrived without a session, so the stroke-power
+  cross-check isn't available in v1. The mapping 0x9E→first half-stroke and 0x9F→second
+  remains unconfirmed.
 
 Power from proprietary stroke data, as computed in `RawRevolution.b.a`. This is a
 fallback and cross-check only, because FTMS gives power directly:
@@ -111,7 +119,9 @@ cadence = 60 / t
 ```
 
 Distance in the app comes from speed, which is modelled from power and the current
-gear. That model is too involved to copy for v1, so **FTMS supplies distance**.
+gear. The bike's FTMS speed is that same modelled speed: at about 83 rpm it read
+22.7 km/h in gear 6, and about 32 km/h at 66 rpm in gear 16. **Distance is therefore
+integrated from FTMS speed** (§1.4).
 
 ### 1.4 FTMS (standard, Bluetooth SIG spec)
 
@@ -134,6 +144,21 @@ each one is present only when its flag bit is set:
 | 11 | Elapsed time | u16 s |
 | 12 | Remaining time | u16 s |
 
+**What the Atom actually sends (confirmed):**
+- The flags are always `0x0044`: instantaneous speed, cadence and power, and **no
+  total distance**. Example frame: `44 00 AE 0C 85 00 E7 00` = 32.46 km/h, 66.5 rpm, 231 W.
+- Notifications arrive about every 450–550 ms. The values change about once a second,
+  so most frames are repeats.
+- Data streams as soon as the characteristic is subscribed, with no Control Point
+  interaction, and it runs alongside the proprietary service on the same connection.
+
+Distance is the integral of speed over time, computed by `proto::Odometer`. Each
+frame's speed is held until the next frame arrives, and a gap longer than 2 s is
+counted as 2 s, so a dropped link doesn't add distance.
+
+The bike also has CSC `0x1816` (cumulative wheel revolutions). It could serve as a
+cross-check later, but the virtual wheel circumference is unknown.
+
 Control Point `0x2AD9` (write + indicate) is used only as a fallback for ergo:
 `0x00` Request Control → `0x07` Start → `0x05` Set Target Power `s16 W`. It replies
 with `0x80 <op> <result>`. There is no standard way to set a gear over FTMS.
@@ -146,9 +171,11 @@ with `0x80 <op> <result>`. There is no standard way to set a gear over FTMS.
 
 - Gear is only available on the proprietary service, so ergo goes through it too. That
   leaves one control channel, and both commands get an echo we can check.
-- FTMS Indoor Bike Data gives power and distance as the bike itself computes them. No
-  calibration or gear model is needed, and it is easy to parse on the MCU.
-- Proprietary stroke power is decoded only to log it and cross-check FTMS (with `--raw`).
+- FTMS Indoor Bike Data gives power and speed as the bike itself computes them.
+  Distance is integrated from that speed (§1.4). No calibration or gear model is
+  needed, and it is easy to do on the MCU.
+- Proprietary stroke power is decoded but not used in v1. The bike only streams it
+  during a session.
 
 ### 2.1 Crate layout (so the code can move to the MCU)
 
@@ -173,6 +200,7 @@ pub enum Event { Gear(u8), Ergo { on: bool, watts: u16 }, Stroke0 {..}, Unknown 
 pub fn decode(pkt: &[u8]) -> Option<Event>;
 pub struct BikeData { power_w: Option<i16>, distance_m: Option<u32>, cadence_rpm: Option<f32>, speed_kmh: Option<f32> }
 pub fn parse_indoor_bike_data(b: &[u8]) -> Option<BikeData>;
+pub struct Odometer;  // update(now_ms, speed_kmh), metres()
 ```
 
 The same crate builds for `thumbv7em-none-eabihf`, and is used later with `trouble`
@@ -188,7 +216,7 @@ parsed by hand, and errors are returned as `Box<dyn Error>`.
 wattbike scan                         # list nearby WattbikeAtom* devices (name, addr, RSSI)
 wattbike probe [--device X] [--secs N] [--session] [--gear N | --erg W]
                                       # step 0: Get* commands, optional set, print raw notifications (WB + 2AD2)
-wattbike ride  [--device X] [--erg W | --gear N] [--raw]
+wattbike ride  [--device X] [--erg W | --gear N] [--raw]   # --raw: hex of every WB packet
 ```
 
 In `ride`, the CLI connects, subscribes to notifications, applies the starting mode,
@@ -214,25 +242,24 @@ accept only one central at a time.
 
 ## 3. Plan
 
-### Step 0: Discovery on the real bike (do this first; 0.1 done)
-A minimal `probe` command that answers the open questions:
-1. ~~Advertised name format, and whether FTMS `0x1826` and `B4CC1223…` are both
-   present on one connection.~~ **Done**: `WattbikeAtom26113232`, and both are present (§1.2).
-2. ~~Notify/write characteristic UUIDs~~ (**done**: `B4CC1224` / `B4CC1225`). Still to do:
-   write `GetVersionEx`, `GetGear` and `GetErgoMode` to `B4CC1225`, and record the
-   replies on `B4CC1224` (including the inbound device byte).
-3. Whether `SetGear` and `SetErgoMode` take effect **without** StartSession. If they
-   don't, add StartSession/EndSession to `ride`.
-4. Whether FTMS Indoor Bike Data streams with no Control Point interaction, and which flags the bike sets.
-5. Whether proprietary commands still work while the FTMS data subscription is active.
-
-Save the hex captures in `proto/tests/fixtures/` and use them as golden test data.
-
-**Exit:** all five answered. Update §1 of this spec with the results.
+### Step 0: Discovery on the real bike (**done** 2026-12-30)
+A minimal `probe` command answered the open questions. Captures are in
+`proto/tests/fixtures/probe-2026-12-30.log`.
+1. **Name and services:** `WattbikeAtom26113232`, with FTMS and the Wattbike service
+   on one connection (§1.2).
+2. **Characteristics and replies:** `B4CC1224` notifies and `B4CC1225` takes writes.
+   Replies come back in about 60–90 ms with inbound device byte `0x03` (§1.3).
+3. **No session needed:** `SetGear` and `SetErgoMode` work without StartSession. Gear 6
+   gave about 60 W at 83 rpm and gear 16 about 215 W at 66 rpm. Ergo held 150 W ±10 at
+   76 rpm after about 10 s.
+4. **FTMS data:** it streams with no Control Point interaction. The flags are `0x0044`
+   (speed, cadence, power) and there is **no distance**, so distance is integrated (§1.4).
+5. **Both together:** proprietary commands work while FTMS data is subscribed.
 
 ### Step 1: `proto` crate
-Encoder, decoder, FTMS parser and power calculation, with unit tests (§4.1).
-**Exit:** `cargo test -p proto` passes, and `cargo build -p proto --target thumbv7em-none-eabihf` builds.
+Encoder, decoder, FTMS parser, power calculation and odometer, with unit and replay
+tests (§4.1). **Done.**
+**Exit:** `cargo test -p wattbike-proto` passes, and `cargo build -p wattbike-proto --target thumbv7em-none-eabihf` builds.
 
 ### Step 2: CLI `scan` / `probe` / `ride`
 **Exit:** the hardware checks in §4.3 pass.
@@ -258,8 +285,13 @@ Embassy plus a BLE central stack, reusing `proto`. The UI could be buttons for g
   flags once they are captured in step 0.
 - **Power calculation:** for t = 0.7 s and forceSum chosen to give F = 150 N with L =
   0.17 m, the expected power is 2π·150·0.17/0.7 ≈ 228.9 W, within 0.1 W.
-- **Replay:** run the step 0 captures through `decode` and `parse_indoor_bike_data`.
-  The test checks that nothing panics and the values are plausible.
+- **Odometer:** constant speed, stopping, a long gap being capped, and the clock going backwards.
+- **Replay** (`proto/tests/replay.rs`, using the step 0 captures):
+  - Every sent packet must equal what the builders produce.
+  - Every bike packet must decode, with device byte `0x03`, and include the expected
+    gear and ergo states.
+  - Every FTMS frame must parse with flags `0x0044`.
+  - Integrating the 21.5 s gear 16 stream must give 160–185 m.
 
 ### 4.2 CLI logic tests
 Keep the link-independent parts (argument parsing, stdin command parsing, status line
@@ -271,16 +303,15 @@ tests. No BLE mocking framework is needed.
 | # | Test | Pass criteria |
 |---|---|---|
 | H1 | `scan` with Wi-Fi/internet off | bike listed by name/addr |
-| H2 | `probe` | GetVersionEx/GetGear/GetErgoMode replies received; 2AD2 notifications arrive while pedalling |
-| H3 | `ride --erg 150`, pedal at 70 then 100 rpm | bike echoes `Ergo{on,150}`; displayed power settles at 150 ±10 W at both cadences |
+| H2 | `probe` | GetVersionEx/GetGear/GetErgoMode replies received; 2AD2 notifications arrive while pedalling (**passed** 2026-12-30) |
+| H3 | `ride --erg 150`, pedal at 70 then 100 rpm | bike echoes `Ergo{on,150}`; displayed power settles at 150 ±10 W at both cadences (probe: passed at 76 rpm) |
 | H4 | `e 250` while riding | echo 250; power moves to ≈250 within ~5 s |
 | H5 | `ride --gear 8`, then `g 14`, at a steady cadence | echo `Gear(8)` then `Gear(14)`; power rises noticeably at the same cadence; resistance clearly changes |
 | H6 | `g` while in ergo | ergo-off echo first, then gear echo; power now follows cadence |
 | H7 | invalid input (`e -5`, `g 30`) | rejected locally, nothing sent |
-| H8 | ride 2 km (by FTMS) | distance increases monotonically; matches the bike's own figure / a third-party app within 2 % over the same ride |
-| H9 | `--raw` stroke power vs FTMS power | agree within ~5 % at steady state (checks the decode) |
-| H10 | `q` / Ctrl-C during ergo | ergo-off sent; on next connect `GetErgoMode` reports off |
-| H11 | pull the bike's power / walk out of range | CLI reports disconnect and exits cleanly (no hang) |
+| H8 | ride about 2 km | distance increases monotonically, and matches a Hub ride or a third-party app (Zwift etc.) over a similar ride within 3 % |
+| H9 | `q` / Ctrl-C during ergo | ergo-off sent; on next connect `GetErgoMode` reports off |
+| H10 | pull the bike's power / walk out of range | CLI reports disconnect and exits cleanly (no hang) |
 
 Cross-reference for H3–H8: if available, run Zwift or nRF Connect on the same session,
 or compare against a previous Hub ride.
@@ -288,12 +319,8 @@ or compare against a previous Hub ride.
 ---
 
 ## 5. Risks and open questions
-- A session may be required before gear or ergo take effect (step 0.3). The fix is
-  known (StartSession), but it adds a little state.
-- FTMS data and the proprietary service might not work together on one connection
-  (step 0.5). If they don't, compute power from strokes. Distance would then need a
-  model; the simplest is integrating FTMS speed, or failing that the app's default
-  speed formula in `RawRevolution.b.a` (the polynomial in log10(power)).
+- Integrated distance may drift slightly from the Hub app's figure, because the app
+  integrates per revolution while we integrate per second of FTMS speed. H8 checks it.
 - The gear count depends on the gearing preset configured on the bike (11 or 22).
   `GetGearsConfig` (`0xEB`) can read it later if needed.
 - The proprietary protocol is undocumented and may change with firmware. Log the
